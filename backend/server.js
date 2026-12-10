@@ -1,0 +1,30 @@
+require('dotenv').config();
+const express=require('express'), mongoose=require('mongoose'), cors=require('cors');
+const app=express(); app.use(cors()); app.use(express.json());
+const {Schema}=mongoose, O=Schema.Types.ObjectId;
+const User=mongoose.model('User',new Schema({name:String,email:{type:String,unique:true}},{timestamps:true}));
+const Channel=mongoose.model('Channel',new Schema({name:{type:String,required:true,unique:true},description:String},{timestamps:true}));
+const Message=mongoose.model('Message',new Schema({senderId:{type:O,ref:'User',required:true},channelId:{type:O,ref:'Channel'},receiverId:{type:O,ref:'User'},content:{type:String,required:true,trim:true,maxlength:2000},isQuestion:Boolean,status:{type:String,enum:['None','Pending','Answered','Resolved']},responses:[{senderId:{type:O,ref:'User'},content:String,createdAt:{type:Date,default:Date.now}}],resolvedAt:Date},{timestamps:true}));
+Message.schema.index({channelId:1,createdAt:1}); Message.schema.index({isQuestion:1,status:1});
+const question=s=>/\?|^(what|when|where|why|who|which|how|can|could|should|is|are|will|would|do|does)\b/i.test(s.trim());
+const fail=(status,message)=>Object.assign(new Error(message),{status});
+const bodyText=s=>{if(typeof s!=='string'||!s.trim()||s.length>2000)throw fail(400,'Enter 1-2000 characters');return s.trim()};
+const wrap=fn=>(req,res,next)=>Promise.resolve(fn(req,res)).catch(next);
+const send=(res,data,status=200)=>res.status(status).json({success:true,data});
+const visible=u=>({$or:[{channelId:{$ne:null}},{senderId:u},{receiverId:u}]});
+async function user(id){if(!mongoose.isValidObjectId(id)||!await User.exists({_id:id}))throw fail(400,'Invalid user');return id;}
+async function message(id){const m=await Message.findById(id);if(!m)throw fail(404,'Message not found');return m;}
+function access(m,u){if(!m.channelId&&String(m.senderId)!==u&&String(m.receiverId)!==u)throw fail(403,'Conversation unavailable');}
+app.get('/api/users',wrap(async(q,r)=>send(r,await User.find())));
+app.get('/api/channels',wrap(async(q,r)=>send(r,await Channel.find())));
+app.post('/api/channels',wrap(async(q,r)=>send(r,await Channel.create({name:bodyText(q.body.name),description:q.body.description||''}),201)));
+app.get('/api/messages',wrap(async(q,r)=>{const u=await user(q.query.senderId);const {channelId,receiverId}=q.query;let f;if(channelId)f={channelId};else if(receiverId)f={channelId:null,$or:[{senderId:u,receiverId},{senderId:receiverId,receiverId:u}]};else f=visible(u);send(r,await Message.find(f).sort({createdAt:1}));}));
+app.post('/api/messages',wrap(async(q,r)=>{const {senderId,channelId,receiverId}=q.body;await user(senderId);if(Boolean(channelId)===Boolean(receiverId))throw fail(400,'Choose one conversation');if(channelId&&!await Channel.exists({_id:channelId}))throw fail(400,'Invalid channel');if(receiverId)await user(receiverId);const content=bodyText(q.body.content),isQuestion=question(content);send(r,await Message.create({senderId,channelId,receiverId,content,isQuestion,status:isQuestion?'Pending':'None'}),201)}));
+app.patch('/api/messages/:id',wrap(async(q,r)=>{const m=await message(q.params.id);if(String(m.senderId)!==q.body.senderId)throw fail(403,'Only sender can edit');m.content=bodyText(q.body.content);const is=question(m.content);if(is!==m.isQuestion){m.isQuestion=is;m.status=is?'Pending':'None';m.responses=[];m.resolvedAt=null;}send(r,await m.save());}));
+app.delete('/api/messages/:id',wrap(async(q,r)=>{const m=await message(q.params.id);if(String(m.senderId)!==q.body.senderId)throw fail(403,'Only sender can delete');await m.deleteOne();send(r,{deleted:true});}));
+app.get('/api/questions',wrap(async(q,r)=>{const u=await user(q.query.senderId);const f={...visible(u),isQuestion:true};if(q.query.status&&q.query.status!=='All')f.status=q.query.status;send(r,await Message.find(f).sort({createdAt:-1}));}));
+app.post('/api/questions/:id/responses',wrap(async(q,r)=>{const u=await user(q.body.senderId),m=await message(q.params.id);access(m,u);if(!m.isQuestion||m.status==='Resolved')throw fail(400,'Reopen question before answering');m.responses.push({senderId:u,content:bodyText(q.body.content)});m.status='Answered';send(r,await m.save(),201);}));
+app.patch('/api/questions/:id/status',wrap(async(q,r)=>{const u=await user(q.body.senderId),m=await message(q.params.id);access(m,u);if(String(m.senderId)!==u)throw fail(403,'Only question author can resolve or reopen');const s=q.body.status;if(!m.isQuestion||!((m.status==='Answered'&&s==='Resolved')||(m.status==='Resolved'&&s==='Pending')))throw fail(400,'Invalid status transition');m.status=s;m.resolvedAt=s==='Resolved'?new Date():null;send(r,await m.save());}));
+app.get('/api/analytics',wrap(async(q,r)=>{const u=await user(q.query.senderId),f=visible(u);const rows=await Message.aggregate([{$match:{...visible(new mongoose.Types.ObjectId(u)),isQuestion:true}},{$group:{_id:'$status',count:{$sum:1}}}]);const count=s=>rows.find(x=>x._id===s)?.count||0;const pending=count('Pending'),answered=count('Answered'),resolved=count('Resolved'),totalQuestions=pending+answered+resolved;send(r,{pending,answered,resolved,totalQuestions,totalMessages:await Message.countDocuments(f),resolutionRate:totalQuestions?Math.round(resolved/totalQuestions*100):0});}));
+app.use((e,q,r,n)=>r.status(e.status||(e.name==='ValidationError'||e.name==='CastError'?400:e.code===11000?409:500)).json({success:false,message:e.message}));
+async function start(){await mongoose.connect(process.env.MONGO_URI||'mongodb://127.0.0.1:27017/slack_enhanced');for(const name of ['Aryan','Rahul','Priya'])await User.updateOne({email:name.toLowerCase()+'@demo.local'},{$setOnInsert:{name}},{upsert:true});for(const name of ['general','development','design'])await Channel.updateOne({name},{$setOnInsert:{description:'Team '+name+' discussion'}},{upsert:true});app.listen(process.env.PORT||5000,()=>console.log('API running on port '+(process.env.PORT||5000)));}start().catch(e=>{console.error(e.message);process.exit(1)});
